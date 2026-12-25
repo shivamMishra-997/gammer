@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,400;0,700;1,700&family=Russo+One&display=swap"
+      rel="stylesheet"
+    >
+    <link rel="stylesheet" href="style.css">
+    <title>Book a slot | PlayStation Gaming Café</title>
+  </head>
+  <body>
+    <nav>
+      <a href="index.html">
+        <img src="logo.png" alt="PlayStation Gaming Café">
+      </a>
+      <a href="index.html">Back to home</a>
+    </nav>
+
+    <section>
+      <h1>Book your slot</h1>
+      <p id="mode"></p>
+
+      <h3>Zone</h3>
+      <div class="pills" id="zones"></div>
+
+      <h3>Day</h3>
+      <div class="pills" id="days"></div>
+
+      <h3>Duration</h3>
+      <div class="pills" id="durs"></div>
+
+      <h3>Start time (IST)</h3>
+      <div class="slots" id="slots" aria-live="polite"></div>
+
+      <form class="card" id="form">
+        <p id="sum">Pick a free time above.</p>
+        <input
+          id="who"
+          placeholder="Your name"
+          aria-label="Your name"
+          required
+          maxlength="40"
+        >
+        <input
+          id="tel"
+          type="tel"
+          placeholder="Phone number"
+          aria-label="Phone number"
+          required
+          pattern="[0-9+ ]{10,15}"
+        >
+        <button class="btn" id="go" type="submit">Book slot</button>
+        <p id="msg" role="status"></p>
+        <small>
+          Free cancellation or rescheduling up to 2 hours before your slot.
+          Pay at the café.
+        </small>
+      </form>
+    </section>
+
+    <script>
+      // Apps Script Deployment ID: AKfycbw8Ip8XXbix4S70aDpjQ4F5NWVs4MLU75iPZssPTadTC9SUWW8cteiLUlO9WGpF0L-Ong
+      const API =
+        "https://script.google.com/macros/s/AKfycbw8Ip8XXbix4S70aDpjQ4F5NWVs4MLU75iPZssPTadTC9SUWW8cteiLUlO9WGpF0L-Ong/exec";
+      const CLOSED_DAY = 1; // Monday (0 = Sunday)
+      const Z = {
+        Console: { c: 6, p: { 1: 149, 2: 298, 3: 447, 8: 599 } },
+        VR: { c: 3, p: { 1: 249, 2: 498, 3: 747 } },
+        PC: { c: 10, p: { 1: 149, 2: 298, 3: 447, 8: 599 } },
+        "Squad Pod": { c: 2, p: { 3: 799 } },
+        "Esports Row": { c: 1, p: { 2: 999 } }
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const day = (i) =>
+        new Date(Date.now() + i * 864e5).toLocaleDateString("en-CA", {
+          timeZone: "Asia/Kolkata"
+        });
+      const at = (d, h) => Date.parse(d + "T00:00:00+05:30") + h * 36e5;
+      const isClosedDay = (d) =>
+        new Date(d + "T12:00:00Z").getUTCDay() === CLOSED_DAY;
+      const hours = (d) =>
+        isClosedDay(d)
+          ? [11, 11]
+          : [0, 5, 6].includes(new Date(d + "T12:00:00Z").getUTCDay())
+            ? [10, 25]
+            : [11, 23];
+      const fmt = (h) =>
+        (h % 12 || 12) + ":00 " + (h % 24 < 12 ? "AM" : "PM");
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const saved = () => {
+        try {
+          return JSON.parse(localStorage.getItem("ps")) || [];
+        } catch {
+          return [];
+        }
+      };
+
+      const q = new URLSearchParams(location.search).get("zone");
+      let zone = Z[q] ? q : "Console";
+      let date = day(0);
+      let dur = +Object.keys(Z[zone].p)[0];
+      let start = null;
+      let busy = [];
+      let req = 0;
+      let submitting = false;
+
+      if (!API) {
+        $("mode").textContent =
+          "Demo mode: sample availability. Bookings stay in this browser until Google Calendar is connected.";
+      }
+
+      function jsonpRequest(url, prefix, timeoutMs = 15000) {
+        return new Promise((resolve, reject) => {
+          const callback =
+            prefix + "_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+          const script = document.createElement("script");
+          const cleanup = () => {
+            clearTimeout(timer);
+            delete window[callback];
+            script.remove();
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            const err = new Error("The booking server did not respond");
+            err.retryable = true;
+            reject(err);
+          }, timeoutMs);
+
+          window[callback] = (response) => {
+            cleanup();
+            resolve(response);
+          };
+          script.onerror = () => {
+            cleanup();
+            const err = new Error("The booking server could not be reached");
+            err.retryable = true;
+            reject(err);
+          };
+
+          const sep = url.includes("?") ? "&" : "?";
+          script.src = url + sep + "callback=" + encodeURIComponent(callback);
+          document.body.appendChild(script);
+        });
+      }
+
+      async function withBackoff(fn, retries = 2, baseDelay = 600, shouldRetry = () => true) {
+        let attempt = 0;
+        while (true) {
+          try {
+            return await fn(attempt);
+          } catch (err) {
+            if (attempt >= retries || !shouldRetry(err, attempt)) {
+              throw err;
+            }
+            const jitter = Math.floor(Math.random() * 250);
+            const delay = baseDelay * Math.pow(2, attempt) + jitter;
+            attempt += 1;
+            await sleep(delay);
+          }
+        }
+      }
+
+      function pills(el, items, cur, pick) {
+        $(el).replaceChildren(
+          ...items.map(([v, t]) => {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "pill" + (v === cur ? " sel" : "");
+            b.textContent = t;
+            b.disabled = el === "days" && isClosedDay(v);
+            b.onclick = () => pick(v);
+            return b;
+          })
+        );
+      }
+
+      function renderControls() {
+        pills(
+          "zones",
+          Object.keys(Z).map((z) => [z, z]),
+          zone,
+          (v) => {
+            zone = v;
+            dur = +Object.keys(Z[v].p)[0];
+            load();
+          }
+        );
+
+        pills(
+          "days",
+          [...Array(14)].map((_, i) => {
+            const d = day(i);
+            return [
+              d,
+              new Date(d + "T12:00:00Z").toLocaleDateString("en-IN", {
+                weekday: "short",
+                day: "numeric",
+                month: "short"
+              })
+            ];
+          }),
+          date,
+          (v) => {
+            date = v;
+            load();
+          }
+        );
+
+        pills(
+          "durs",
+          Object.keys(Z[zone].p).map((n) => [
+            +n,
+            n + (n > 1 ? " hours" : " hour")
+          ]),
+          dur,
+          (v) => {
+            dur = v;
+            start = null;
+            renderControls();
+            draw();
+          }
+        );
+      }
+
+      const left = (h) =>
+        Z[zone].c -
+        busy.filter(
+          (b) =>
+            b.zone === zone &&
+            b.start < at(date, h + 1) &&
+            b.end > at(date, h)
+        ).length;
+
+      function draw() {
+        const [o, c] = hours(date);
+        if (isClosedDay(date)) {
+          $("slots").textContent = "Closed on Mondays.";
+          $("sum").textContent =
+            "The café is closed on Mondays. Please choose another day.";
+          return;
+        }
+        $("slots").replaceChildren(
+          ...Array.from({ length: c - o }, (_, i) => {
+            const h = o + i;
+            const n = left(h);
+            const past = at(date, h) <= Date.now();
+            let fits = h + dur <= c;
+
+            for (let x = h; x < h + dur; x++) {
+              if (left(x) < 1) {
+                fits = false;
+              }
+            }
+
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className =
+              "pill" +
+              (start !== null && h >= start && h < start + dur
+                ? " sel"
+                : "");
+            b.disabled = past || !fits;
+            b.textContent =
+              fmt(h) +
+              " · " +
+              (past
+                ? "Past"
+                : n < 1
+                  ? "Booked"
+                  : fits
+                    ? n + " free"
+                    : "Too short");
+            b.onclick = () => {
+              start = h;
+              draw();
+            };
+            return b;
+          })
+        );
+
+        $("sum").textContent =
+          start === null
+            ? "Pick a free time above."
+            : `${zone}, ${date}, ${fmt(start)} to ${fmt(start + dur)}: ₹${Z[zone].p[dur]}`;
+      }
+
+      async function load() {
+        const n = ++req;
+        start = null;
+        busy = [];
+        renderControls();
+        $("slots").textContent = "Loading times…";
+
+        try {
+          let data;
+          if (API) {
+            const response = await withBackoff(
+              (attempt) => {
+                if (n !== req) return Promise.resolve({ busy: [] });
+                return jsonpRequest(
+                  API +
+                    "?date=" +
+                    encodeURIComponent(date) +
+                    "&_=" +
+                    Date.now() +
+                    "&retry=" +
+                    attempt,
+                  "psLoad" + n
+                );
+              },
+              2,
+              600,
+              (err) => n === req && Boolean(err && err.retryable)
+            );
+            if (n !== req) return;
+            if (!response || !Array.isArray(response.busy)) {
+              throw new Error(
+                (response && response.error) ||
+                  "The booking server returned an invalid response"
+              );
+            }
+            data = response.busy;
+          } else {
+            data = [13, 18, 19]
+              .flatMap((h) =>
+                Array(Z[zone].c).fill({
+                  zone,
+                  start: at(date, h),
+                  end: at(date, h + 1)
+                })
+              )
+              .concat(saved());
+          }
+
+          if (n !== req) return;
+          busy = data;
+          draw();
+        } catch {
+          if (n === req) {
+            $("slots").textContent =
+              "Times did not load after retrying. Check your connection and pick the day again.";
+          }
+        }
+      }
+
+      $("form").onsubmit = async (e) => {
+        e.preventDefault();
+        if (submitting) return;
+
+        if (start === null) {
+          $("msg").textContent = "Pick a free time first.";
+          return;
+        }
+
+        const b = {
+          zone,
+          date,
+          hour: start,
+          dur,
+          name: $("who").value.trim(),
+          phone: $("tel").value.trim()
+        };
+        const s = at(date, start);
+        const end = s + dur * 36e5;
+
+        if (!(s > Date.now() && s < Date.now() + 15 * 864e5)) {
+          $("msg").textContent =
+            "Select a future slot within the next 14 days.";
+          return;
+        }
+
+        submitting = true;
+        $("go").disabled = true;
+        $("msg").textContent = "Booking…";
+
+        try {
+          if (API) {
+            const attemptId = Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+            const params = new URLSearchParams({
+              action: "book",
+              zone: b.zone,
+              date: b.date,
+              hour: String(b.hour),
+              dur: String(b.dur),
+              name: b.name,
+              phone: b.phone,
+              attemptId
+            });
+            const r = await withBackoff(
+              (attempt) => {
+                if (attempt > 0) {
+                  $("msg").textContent = `Connection hiccup — retrying (${attempt}/1)…`;
+                }
+                return jsonpRequest(
+                  API + "?" + params.toString(),
+                  "psBook"
+                );
+              },
+              1,
+              900,
+              (err) => Boolean(err && err.retryable)
+            );
+            if (!r || !r.ok) {
+              throw new Error((r && r.error) || "Booking failed");
+            }
+          } else {
+            localStorage.setItem(
+              "ps",
+              JSON.stringify([...saved(), { zone, start: s, end }])
+            );
+          }
+
+          const g = (t) =>
+            new Date(t).toISOString().replace(/[-:]|\.\d{3}/g, "");
+          $("who").value = "";
+          $("tel").value = "";
+          await load();
+          $("msg").innerHTML =
+            `Slot booked. <a target="_blank" rel="noopener" href="https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(
+              "PlayStation Café: " + b.zone
+            )}&dates=${g(s)}/${g(end)}">Add to my Google Calendar</a>`;
+        } catch (err) {
+          await load();
+          $("msg").textContent =
+            "Not booked: " + err.message + ". Please pick a time again.";
+        } finally {
+          submitting = false;
+          $("go").disabled = false;
+        }
+      };
+
+      load();
+    </script>
+  </body>
+</html>
